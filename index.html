@@ -28,10 +28,19 @@
             orderBy, 
             onSnapshot 
         } from "https://www.gstatic.com/firebasejs/10.11.0/firebase-firestore.js";
+        import {
+            getAuth,
+            setPersistence,
+            browserLocalPersistence,
+            onAuthStateChanged,
+            signInWithEmailAndPassword,
+            signInAnonymously,
+            signOut
+        } from "https://www.gstatic.com/firebasejs/10.11.0/firebase-auth.js";
 
         // 1. Firebase 설정 (실 프로젝트 발급키 적용)
         const firebaseConfig = {
-            apiKey: "AIzaSyAOXTKLTrHfKLPCldszeoq_wEzm5XERSvY",
+            apiKey: "AIzaSyAOXTKLTrHfKLPClDszEoq_wEzm5XERSvY",
             authDomain: "old-gold-buy.firebaseapp.com",
             projectId: "old-gold-buy",
             storageBucket: "old-gold-buy.firebasestorage.app",
@@ -45,10 +54,23 @@
         const db = getFirestore(app);
         const purchasesCol = collection(db, "purchases");
 
+        // 인증 초기화 (관리자 계정 로그인 / 고객 접수용 익명 인증)
+        const auth = getAuth(app);
+        setPersistence(auth, browserLocalPersistence).catch(() => {});
+
         // 전역 스코프 연결
         window.db = db;
         window.purchasesCol = purchasesCol;
         window.fbSDK = { addDoc, getDocs, doc, updateDoc, deleteDoc, query, orderBy, onSnapshot };
+        window.auth = auth;
+        window.fbAuthSDK = { signInAnonymously, signOut, signInWithEmailAndPassword };
+
+        // 로그인 상태가 바뀌면 화면 쪽에 알린다 (모듈 스크립트는 별도 범위라 콜백으로 전달)
+        onAuthStateChanged(auth, (user) => {
+            if (typeof window.applyAuthState === "function") {
+                window.applyAuthState(user);
+            }
+        });
     </script>
 
     <style>
@@ -301,7 +323,7 @@
                     <button type="button" onclick="closeLoginModal()" data-i18n="btnCancel" class="w-1/3 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold py-3.5 rounded-xl transition text-sm">
                         취소
                     </button>
-                    <button type="submit" class="w-2/3 bg-slate-900 hover:bg-slate-800 text-amber-400 border border-amber-500/50 font-bold py-3.5 rounded-xl shadow-lg transition text-sm flex items-center justify-center gap-2">
+                    <button type="submit" id="btnLoginSubmit" class="w-2/3 bg-slate-900 hover:bg-slate-800 text-amber-400 border border-amber-500/50 font-bold py-3.5 rounded-xl shadow-lg transition text-sm flex items-center justify-center gap-2">
                         <i class="fa-solid fa-key"></i> <span data-i18n="btnAdminConnect">관리자 접속</span>
                     </button>
                 </div>
@@ -689,7 +711,8 @@
 
     <!-- 로직 JS -->
     <script>
-        const INITIAL_ADMIN_PW = "jimmy0309!";
+        // 관리자 계정 (비밀번호는 Firebase 인증에서 서버 측으로 검증 — 코드에 비밀번호를 두지 않는다)
+        const ADMIN_EMAIL = "jimmylim0309@gmail.com";
         const MAX_PHOTOS = 4;
 
         // 다국어 사전 (한국어 / 태국어 - 화폐단위 '원'은 태국어 발음 'วอน'으로 표기)
@@ -1334,24 +1357,80 @@
             document.getElementById('loginModal').classList.add('hidden');
         }
 
-        // 로그인 처리
-        function handleLogin(e) {
+        // 로그인 처리 (Firebase 인증으로 비밀번호 확인)
+        async function handleLogin(e) {
             e.preventDefault();
-            const pw = document.getElementById('loginPassword').value;
-            if (pw === INITIAL_ADMIN_PW) {
-                isAdminAuthenticated = true;
-                closeLoginModal();
-                switchToAdminMode();
-            } else {
+            const pwInput = document.getElementById('loginPassword');
+            const pw = pwInput.value;
+            const loginBtn = document.getElementById('btnLoginSubmit');
+            if (!window.auth || !pw) {
                 document.getElementById('loginError').classList.remove('hidden');
+                return;
+            }
+            if (loginBtn) { loginBtn.disabled = true; loginBtn.classList.add('opacity-60'); }
+            try {
+                const cred = await window.fbAuthSDK.signInWithEmailAndPassword(window.auth, ADMIN_EMAIL, pw);
+                if (cred && cred.user) {
+                    isAdminAuthenticated = true;
+                    pwInput.value = '';
+                    document.getElementById('loginError').classList.add('hidden');
+                    closeLoginModal();
+                    switchToAdminMode();
+                } else {
+                    document.getElementById('loginError').classList.remove('hidden');
+                }
+            } catch (err) {
+                console.error("관리자 로그인 실패:", err && err.code);
+                document.getElementById('loginError').classList.remove('hidden');
+            } finally {
+                if (loginBtn) { loginBtn.disabled = false; loginBtn.classList.remove('opacity-60'); }
+            }
+        }
+
+        // 인증 상태 반영 (관리자 세션 복원 / 로그아웃 정리)
+        window.applyAuthState = function(user) {
+            const isAdmin = !!(user && user.email && user.email.toLowerCase() === ADMIN_EMAIL);
+            isAdminAuthenticated = isAdmin;
+
+            const loginBtn = document.getElementById('btnAdminLoginModal');
+            const adminControls = document.getElementById('adminHeaderControls');
+            const adminSectionVisible = !document.getElementById('adminSection').classList.contains('hidden');
+
+            if (isAdmin) {
+                if (loginBtn) loginBtn.classList.add('hidden');
+                if (adminControls) adminControls.classList.remove('hidden');
+            } else {
+                if (adminControls) adminControls.classList.add('hidden');
+                if (loginBtn) loginBtn.classList.remove('hidden');
+                if (adminSectionVisible) {
+                    // 세션이 끊기면 관리자 화면을 닫고 고객 입력 화면으로 돌린다
+                    isFirebaseListening = false;
+                    purchaseData = [];
+                    switchToCustomerMode();
+                }
+            }
+        };
+
+        // 고객 접수 저장용 인증 보장 (관리자 세션이 없으면 익명 인증)
+        async function ensureCustomerAuth() {
+            if (!window.auth || !window.fbAuthSDK) return;
+            if (window.auth.currentUser) return;
+            try {
+                await window.fbAuthSDK.signInAnonymously(window.auth);
+            } catch (err) {
+                console.error("익명 인증 실패:", err && err.code);
             }
         }
 
         // 로그아웃 처리 (고객 모드로 복귀)
         function handleLogout() {
             isAdminAuthenticated = false;
+            isFirebaseListening = false;
             document.getElementById('loginPassword').value = '';
             document.getElementById('loginError').classList.add('hidden');
+            if (window.fbAuthSDK && window.auth) {
+                window.fbAuthSDK.signOut(window.auth).catch(() => {});
+            }
             switchToCustomerMode();
         }
 
@@ -1506,6 +1585,9 @@
         // 신규 매입 등록 (고객용 폼 -> Firebase DB 저장)
         async function handleFormSubmit(e) {
             e.preventDefault();
+
+            // 저장 권한 확인 (관리자 세션이 없으면 익명 인증으로 접수)
+            await ensureCustomerAuth();
 
             if (!hasFormSignature) {
                 showToast(t('alertSignRequired'), true);
